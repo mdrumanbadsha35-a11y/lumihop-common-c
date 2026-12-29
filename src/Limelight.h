@@ -1068,6 +1068,7 @@ void LiRequestIdrFrame(void);
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
 #define LI_FF_CLIPBOARD_TEXT    0x01000000 // LiSendClipboardText() supported
+#define LI_FF_VIDEO_PAUSE       0x02000000 // LiSendVideoState() supported
 uint32_t LiGetHostFeatureFlags(void);
 
 // This function puts UTF-8 text on the host's clipboard. It blocks while the text is sent in small pieces, so
@@ -1082,6 +1083,11 @@ int LiSendClipboardText(const char* text, uint32_t length);
 // This function turns clipboard synchronization on or off. It is off when the connection starts, and the host
 // neither sends nor accepts text while it is off. The rules and results of LiSendClipboardText() apply.
 int LiSendClipboardState(bool active);
+
+// This function tells the host whether to send video. While it is off, the connection stays up without using
+// bandwidth for video. When it is turned on again, the host starts with an IDR frame. Returns 0 on success,
+// or LI_ERR_UNSUPPORTED if the host can't do this. It then goes on sending video.
+int LiSendVideoState(bool active);
 
 // This function returns a pairing PIN string. It must be freed by calling LiFreePairingPin().
 char* LiGeneratePairingPin(void);

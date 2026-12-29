@@ -151,6 +151,7 @@ static uint32_t clipboardTransferId;
 #define PTYPE_SET_MOTION_EVENT      0x5501 // Sunshine protocol extension
 #define PTYPE_SET_RGB_LED           0x5502 // Sunshine protocol extension
 #define PTYPE_DS_ADAPTIVE_TRIGGERS  0x5503 // Sunshine protocol extension
+#define PTYPE_VIDEO_STATE           0x5581 // LumiHop Host protocol extension
 
 #define PAYLOAD_REQUEST_IDR_FRAME     "\x00\x00"
 #define PAYLOAD_LEN_REQUEST_IDR_FRAME 2
@@ -1580,6 +1581,16 @@ static bool waitToSendClipboard(uint64_t deadlineMs) {
 
         PltSleepMs(2);
     }
+}
+
+int LiSendVideoState(bool active) {
+    uint8_t payload = active ? 1 : 0;
+
+    if (!(SunshineFeatureFlags & LI_FF_VIDEO_PAUSE) || !(EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2)) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    return sendMessageEnet(PTYPE_VIDEO_STATE, sizeof(payload), &payload, CTRL_CHANNEL_URGENT, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
 }
 
 int LiSendClipboardState(bool active) {
