@@ -523,6 +523,11 @@ typedef void(*ConnListenerSetAdaptiveTriggers)(uint16_t controllerNumber, uint8_
 // This callback is invoked to set a controller's RGB LED (if present).
 typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b);
 
+// This callback is invoked when text was copied on the host. The text is UTF-8 and null-terminated, and it
+// is only valid during the callback. Clipboard synchronization is optional: leave this callback NULL to
+// disable it. The host is then told not to send its clipboard, and LiSendClipboardText() is unsupported.
+typedef void(*ConnListenerClipboardText)(const char* text, uint32_t length);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -536,6 +541,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetMotionEventState setMotionEventState;
     ConnListenerSetControllerLED setControllerLED;
     ConnListenerSetAdaptiveTriggers setAdaptiveTriggers;
+    ConnListenerClipboardText clipboardText;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -1061,7 +1067,21 @@ void LiRequestIdrFrame(void);
 // This function returns any extended feature flags supported by the host.
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
+#define LI_FF_CLIPBOARD_TEXT    0x01000000 // LiSendClipboardText() supported
 uint32_t LiGetHostFeatureFlags(void);
+
+// This function puts UTF-8 text on the host's clipboard. It blocks while the text is sent in small pieces, so
+// that input isn't delayed. It must not be called on a thread that handles input or rendering, and it must
+// return before LiStopConnection() is called. LiInterruptConnection() makes it return early.
+//
+// Returns 0 on success, LI_ERR_UNSUPPORTED if the host or this client doesn't synchronize the clipboard,
+// or another negative value if the text is empty, too long or couldn't be sent.
+#define LI_CLIPBOARD_MAX_TEXT_LENGTH (1024 * 1024)
+int LiSendClipboardText(const char* text, uint32_t length);
+
+// This function turns clipboard synchronization on or off. It is off when the connection starts, and the host
+// neither sends nor accepts text while it is off. The rules and results of LiSendClipboardText() apply.
+int LiSendClipboardState(bool active);
 
 // This function returns a pairing PIN string. It must be freed by calling LiFreePairingPin().
 char* LiGeneratePairingPin(void);

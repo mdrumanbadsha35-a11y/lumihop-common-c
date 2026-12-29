@@ -1,4 +1,5 @@
 #include "Limelight-internal.h"
+#include "Clipboard.h"
 
 // This is a private header, but it just contains some time macros
 #include <enet/time.h>
@@ -88,6 +89,10 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
             uint8_t left[DS_EFFECT_PAYLOAD_SIZE];
             uint8_t right[DS_EFFECT_PAYLOAD_SIZE];
         } dsAdaptiveTrigger;
+        struct {
+            char* text;
+            uint32_t length;
+        } clipboard;
     } data;
     LINKED_BLOCKING_QUEUE_ENTRY entry;
 } QUEUED_ASYNC_CALLBACK, *PQUEUED_ASYNC_CALLBACK;
@@ -127,6 +132,9 @@ static PLT_EVENT idrFrameRequiredEvent;
 static PPLT_CRYPTO_CONTEXT encryptionCtx;
 static PPLT_CRYPTO_CONTEXT decryptionCtx;
 
+static CLIPBOARD_ASSEMBLER clipboardAssembler; // Only used by the control receive thread
+static uint32_t clipboardTransferId;
+
 #define CONN_IMMEDIATE_POOR_LOSS_RATE 30
 #define CONN_CONSECUTIVE_POOR_LOSS_RATE 15
 #define CONN_OKAY_LOSS_RATE 5
@@ -154,6 +162,11 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 
 #define PERIODIC_PING_INTERVAL_MS 100
 
+// The next piece of a clipboard text waits while more than this is unacknowledged, so that input
+// never queues up behind it
+#define CLIPBOARD_MAX_IN_TRANSIT (16 * 1024)
+#define CLIPBOARD_SEND_TIMEOUT_MS 10000
+
 // Initializes the control stream
 int initializeControlStream(void) {
     atomic_store_explicit(&stopping, false, memory_order_relaxed);
@@ -180,6 +193,7 @@ int initializeControlStream(void) {
     decryptionCtx = PltCreateCryptoContext(CTRL_CHANNEL_COUNT);
     atomic_store_explicit(&hdrEnabled, false, memory_order_relaxed);
     memset(&hdrMetadata, 0, sizeof(hdrMetadata));
+    clipboardTransferId = 0;
 
     return 0;
 }
@@ -199,6 +213,7 @@ void destroyControlStream(void) {
     LC_ASSERT(atomic_load_explicit(&stopping, memory_order_relaxed));
     PltDestroyCryptoContext(encryptionCtx);
     PltDestroyCryptoContext(decryptionCtx);
+    clipboardAssemblerReset(&clipboardAssembler);
     PltCloseEvent(&idrFrameRequiredEvent);
     freeBasicLbqList(LbqDestroyLinkedBlockingQueue(&referenceFrameControlQueue));
     freeBasicLbqList(LbqDestroyLinkedBlockingQueue(&frameFecStatusQueue));
@@ -884,6 +899,10 @@ static void asyncCallbackThreadFunc(void* context) {
                                                   queuedCb->data.dsAdaptiveTrigger.left,
                                                   queuedCb->data.dsAdaptiveTrigger.right);
             break;
+        case PTYPE_CLIPBOARD:
+            ListenerCallbacks.clipboardText(queuedCb->data.clipboard.text, queuedCb->data.clipboard.length);
+            free(queuedCb->data.clipboard.text);
+            break;
         default:
             // Unhandled packet type from queueAsyncCallback()
             LC_ASSERT(false);
@@ -892,6 +911,13 @@ static void asyncCallbackThreadFunc(void* context) {
 
         free(queuedCb);
     }
+}
+
+// The old control encryption reuses IVs after 256 messages, so the clipboard requires the new one
+static bool isClipboardEnabled(void) {
+    return ListenerCallbacks.clipboardText != NULL &&
+           (SunshineFeatureFlags & LI_FF_CLIPBOARD_TEXT) != 0 &&
+           (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0;
 }
 
 static bool needsAsyncCallback(unsigned short packetType) {
@@ -964,6 +990,36 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
     err = LbqOfferQueueItem(&asyncCallbackQueue, queuedCb, &queuedCb->entry);
     if (err != LBQ_SUCCESS) {
         Limelog("Failed to queue async callback: %d\n", err);
+        free(queuedCb);
+    }
+}
+
+static void processClipboardMessage(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
+    PQUEUED_ASYNC_CALLBACK queuedCb;
+    char* text;
+    uint32_t textLength;
+
+    // The host shouldn't send this if we didn't ask for it
+    if (!isClipboardEnabled() || packetLength <= (int)sizeof(*ctlHdr)) {
+        return;
+    }
+
+    if (!clipboardAssemblerAdd(&clipboardAssembler, (const uint8_t*)(ctlHdr + 1),
+                               (uint32_t)(packetLength - sizeof(*ctlHdr)), &text, &textLength)) {
+        return;
+    }
+
+    queuedCb = malloc(sizeof(*queuedCb));
+    if (queuedCb == NULL) {
+        free(text);
+        return;
+    }
+
+    queuedCb->packetType = PTYPE_CLIPBOARD;
+    queuedCb->data.clipboard.text = text;
+    queuedCb->data.clipboard.length = textLength;
+    if (LbqOfferQueueItem(&asyncCallbackQueue, queuedCb, &queuedCb->entry) != LBQ_SUCCESS) {
+        free(text);
         free(queuedCb);
     }
 }
@@ -1179,6 +1235,9 @@ static void controlReceiveThreadFunc(void* context) {
             // Process client callbacks in a separate thread
             if (needsAsyncCallback(ctlHdr->type)) {
                 queueAsyncCallback(ctlHdr, packetLength);
+            }
+            else if (ctlHdr->type == PTYPE_CLIPBOARD) {
+                processClipboardMessage(ctlHdr, packetLength);
             }
             else if (ctlHdr->type == PTYPE_TERMINATION) {
                 BYTE_BUFFER bb;
@@ -1490,6 +1549,80 @@ int sendInputPacketOnControlStream(unsigned char* data, unsigned int length, uin
     // Send the input data (no reply expected)
     if (!sendMessageEnet(PTYPE_INPUT_DATA, length, data, channelId, flags, moreData)) {
         return -1;
+    }
+
+    return 0;
+}
+
+static bool waitToSendClipboard(uint64_t deadlineMs) {
+    for (;;) {
+        bool connected, ready;
+
+        if (ConnectionInterrupted || atomic_load_explicit(&stopping, memory_order_relaxed)) {
+            return false;
+        }
+
+        PltLockMutex(&enetMutex);
+        connected = peer != NULL && peer->state == ENET_PEER_STATE_CONNECTED;
+        ready = connected && peer->reliableDataInTransit < CLIPBOARD_MAX_IN_TRANSIT;
+        PltUnlockMutex(&enetMutex);
+
+        if (!connected) {
+            return false;
+        }
+        if (ready) {
+            return true;
+        }
+        if (PltGetMillis() >= deadlineMs) {
+            Limelog("Timed out sending the clipboard\n");
+            return false;
+        }
+
+        PltSleepMs(2);
+    }
+}
+
+int LiSendClipboardState(bool active) {
+    uint8_t message[CLIPBOARD_HEADER_SIZE + 1];
+
+    if (!isClipboardEnabled()) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    clipboardWriteHeader(message, CLIPBOARD_FORMAT_STATE, ++clipboardTransferId, 1, 0);
+    message[CLIPBOARD_HEADER_SIZE] = active ? 1 : 0;
+    return waitToSendClipboard(PltGetMillis() + CLIPBOARD_SEND_TIMEOUT_MS) &&
+           sendMessageEnet(PTYPE_CLIPBOARD, sizeof(message), message, CTRL_CHANNEL_CLIPBOARD, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
+}
+
+int LiSendClipboardText(const char* text, uint32_t length) {
+    uint8_t message[CLIPBOARD_HEADER_SIZE + CLIPBOARD_CHUNK_SIZE];
+    uint64_t deadlineMs;
+    uint32_t transferId;
+
+    if (!isClipboardEnabled()) {
+        return LI_ERR_UNSUPPORTED;
+    }
+    if (length == 0 || length > LI_CLIPBOARD_MAX_TEXT_LENGTH) {
+        return -1;
+    }
+
+    transferId = ++clipboardTransferId;
+    deadlineMs = PltGetMillis() + CLIPBOARD_SEND_TIMEOUT_MS;
+    for (uint32_t offset = 0; offset < length;) {
+        uint32_t chunkLength = MIN(length - offset, CLIPBOARD_CHUNK_SIZE);
+
+        if (!waitToSendClipboard(deadlineMs)) {
+            return -1;
+        }
+
+        clipboardWriteHeader(message, CLIPBOARD_FORMAT_UTF8, transferId, length, offset);
+        memcpy(message + CLIPBOARD_HEADER_SIZE, text + offset, chunkLength);
+        if (!sendMessageEnet(PTYPE_CLIPBOARD, CLIPBOARD_HEADER_SIZE + chunkLength, message,
+                             CTRL_CHANNEL_CLIPBOARD, ENET_PACKET_FLAG_RELIABLE, false)) {
+            return -1;
+        }
+        offset += chunkLength;
     }
 
     return 0;
